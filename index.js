@@ -1,8 +1,9 @@
-// OpenAI API key should be set via environment variable
-// Set it in your shell: export OPENAI_API_KEY='your-key-here'
-
+import dotenv from "dotenv";
 import OpenAI from "openai";
 import readline from "readline";
+
+// Загружаем переменные окружения из .env.local
+dotenv.config({ path: '.env.local' });
 
 // Модули
 import { initLogger, log, LOG_FILE } from "./src/logger.js";

@@ -16,7 +16,16 @@
 ### Установка
 
 ```bash
+# Установка зависимостей
 npm install
+
+# Настройка переменных окружения
+cp .env.example .env.local
+```
+
+Отредактируйте `.env.local` и добавьте ваш OpenAI API ключ:
+```
+OPENAI_API_KEY=your_openai_api_key_here
 ```
 
 ### Запуск
@@ -198,6 +207,7 @@ grep "captureMode" ai-shell-debug.log
 
 - **openai** (6.5.0) - OpenAI API
 - **node-pty** (1.0.0) - Псевдотерминал
+- **dotenv** (^16.3.1) - Управление переменными окружения
 
 ## 🤝 Вклад в проект
 
