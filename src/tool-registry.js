@@ -147,7 +147,16 @@ export class ToolRegistry {
     log("RESULT FROM ptyManager.execute()", result);
     
     // Обновляем контекст сессии на основе вывода команды
-    this.sessionManager.updateFromTerminalOutput(result.output);
+    const contextUpdated = this.sessionManager.updateFromTerminalOutput(result.output);
+    
+    log("CONTEXT UPDATE AFTER COMMAND", {
+      updated: contextUpdated,
+      type: this.sessionManager.getActive().type,
+      metadata: this.sessionManager.getActive().metadata,
+      cwd: this.sessionManager.getActive().cwd,
+      contextInfo: this.sessionManager.getContextInfo(),
+      commandOutput: result.output  // Полный вывод команды
+    });
     
     // Определяем успешность выполнения
     const success = !result.hasError && result.exitCode === 0;
@@ -248,26 +257,36 @@ export class ToolRegistry {
       recentOutput = session.outputBuffer.getLast(2000);
       
       // Очищаем от ANSI для проверки
-      const cleanOutput = recentOutput.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+      let cleanOutput = recentOutput.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+      // Удаляем также OSC последовательности (заголовки окон)
+      cleanOutput = cleanOutput.replace(/\x1b\][^\x07]*\x07/g, '');
+      // Удаляем control sequences
+      cleanOutput = cleanOutput.replace(/\x1b[^\x1b]*?[a-zA-Z]/g, '');
       
-      // Берем только последние 500 символов для проверки приглашения
-      const recentEnd = cleanOutput.slice(-500);
+      // Берем только ПОСЛЕДНЮЮ строку для проверки приглашения
+      const lines = cleanOutput.split(/\r?\n/).filter(l => l.trim().length > 0);
+      const lastLine = lines[lines.length - 1] || '';
+      
+      log('SSH CONNECTION CHECK', { 
+        attempt: attempts, 
+        lastLine: lastLine,
+        totalLines: lines.length,
+        fullCleanOutput: cleanOutput,  // Полный очищенный вывод
+        fullRawOutput: recentOutput    // Полный сырой вывод
+      });
       
       // Проверяем признаки успешного подключения - приглашение user@host
-      // Ищем в конце вывода, исключая локальные приглашения
-      const hasRemotePrompt = /@[\w\-\.]+[:#~]/.test(recentEnd) && 
-                              !recentEnd.includes('AI_SHELL') &&
-                              !recentEnd.includes('akioo@');
+      // Ищем ТОЛЬКО в последней строке, исключая локальные приглашения
+      const hasRemotePrompt = /@[\w\-\.]+[:#~]/.test(lastLine) && 
+                              !lastLine.includes('AI_SHELL') &&
+                              !lastLine.includes('akioo@oleg-laptop');
       
       // Проверяем ошибки SSH во всем выводе
       const hasSSHError = /connection refused|no route to host|timeout|permission denied|host key verification failed/i.test(cleanOutput);
       
-      log('SSH CONNECTION CHECK', { 
-        attempt: attempts, 
+      log('SSH PROMPT CHECK', { 
         hasRemotePrompt, 
-        hasSSHError,
-        recentEnd: recentEnd.slice(-200),
-        fullOutputLength: cleanOutput.length
+        hasSSHError
       });
       
       if (hasSSHError) {
@@ -286,15 +305,22 @@ export class ToolRegistry {
       if (hasRemotePrompt) {
         // Успешное подключение обнаружено!
         // Обновляем контекст на основе приглашения терминала
-        this.sessionManager.updateFromTerminalOutput(recentOutput);
+        // ВАЖНО: сначала обновляем из вывода, потом при необходимости создаем сессию
+        const updated = this.sessionManager.updateFromTerminalOutput(recentOutput);
         
-        // Если updateFromTerminalOutput не смог автоматически определить, создаём сессию вручную
+        log('SSH CONTEXT UPDATE', {
+          updated,
+          currentType: this.sessionManager.getActive().type,
+          currentMetadata: this.sessionManager.getActive().metadata
+        });
+        
+        // Если автоопределение не сработало, создаём SSH сессию вручную
         if (this.sessionManager.getActive().type === 'host') {
           this.sessionManager.enterSSH(host);
         }
         
         const currentContext = this.sessionManager.getContextInfo();
-        this.ptyManager.write(`# ✅ Успешно подключено: ${currentContext}\r`);
+        this.ptyManager.write(`# ✅ Подключено: ${currentContext}\r`);
         
         return { 
           success: true, 
@@ -335,24 +361,35 @@ export class ToolRegistry {
       recentOutput = session.outputBuffer.getLast(2000);
       
       // Очищаем от ANSI для проверки
-      const cleanOutput = recentOutput.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+      let cleanOutput = recentOutput.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+      // Удаляем также OSC последовательности (заголовки окон)
+      cleanOutput = cleanOutput.replace(/\x1b\][^\x07]*\x07/g, '');
+      // Удаляем control sequences
+      cleanOutput = cleanOutput.replace(/\x1b[^\x1b]*?[a-zA-Z]/g, '');
       
-      // Берем только последние 500 символов для проверки приглашения
-      const recentEnd = cleanOutput.slice(-500);
-      
-      // Проверяем признаки успешного входа в контейнер
-      const hasContainerPrompt = /[#\$]\s*$/.test(recentEnd) && 
-                                 !recentEnd.includes('AI_SHELL') &&
-                                 !recentEnd.includes('akioo@');
-      
-      const hasDockerError = /no such container|cannot connect|error response from daemon/i.test(cleanOutput);
+      // Берем только ПОСЛЕДНЮЮ строку для проверки приглашения
+      const lines = cleanOutput.split(/\r?\n/).filter(l => l.trim().length > 0);
+      const lastLine = lines[lines.length - 1] || '';
       
       log('DOCKER ENTER CHECK', { 
         attempt: attempts, 
+        lastLine: lastLine,
+        totalLines: lines.length,
+        fullCleanOutput: cleanOutput,  // Полный очищенный вывод
+        fullRawOutput: recentOutput    // Полный сырой вывод
+      });
+      
+      // Проверяем признаки успешного входа в контейнер
+      // Ищем приглашение с user@host ТОЛЬКО в последней строке
+      const hasContainerPrompt = /@[\w\-]+[:#/]/.test(lastLine) && 
+                                 !lastLine.includes('AI_SHELL') &&
+                                 !lastLine.includes('akioo@oleg-laptop');
+      
+      const hasDockerError = /no such container|cannot connect|error response from daemon/i.test(cleanOutput);
+      
+      log('DOCKER PROMPT CHECK', { 
         hasContainerPrompt, 
-        hasDockerError,
-        recentEnd: recentEnd.slice(-200),
-        fullOutputLength: cleanOutput.length
+        hasDockerError
       });
       
       if (hasDockerError) {
@@ -370,14 +407,23 @@ export class ToolRegistry {
       
       if (hasContainerPrompt) {
         // Успешный вход
-        // Создаём Docker сессию
-        const dockerSession = this.sessionManager.enterDocker(container);
+        // Обновляем контекст на основе приглашения терминала
+        // ВАЖНО: сначала обновляем из вывода, потом при необходимости создаем сессию
+        const updated = this.sessionManager.updateFromTerminalOutput(recentOutput);
         
-        // Обновляем контекст (директорию) на основе приглашения
-        this.sessionManager.updateFromTerminalOutput(recentOutput);
+        log('DOCKER CONTEXT UPDATE', {
+          updated,
+          currentType: this.sessionManager.getActive().type,
+          currentMetadata: this.sessionManager.getActive().metadata
+        });
+        
+        // Если автоопределение не сработало, создаём Docker сессию вручную
+        if (this.sessionManager.getActive().type !== 'docker') {
+          this.sessionManager.enterDocker(container);
+        }
         
         const currentContext = this.sessionManager.getContextInfo();
-        this.ptyManager.write(`# ✅ Успешно вошли: ${currentContext}\r`);
+        this.ptyManager.write(`# ✅ Вошли в контейнер: ${currentContext}\r`);
         
         return { 
           success: true, 

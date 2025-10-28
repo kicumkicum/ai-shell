@@ -9,7 +9,7 @@ export const CONFIG = {
   },
   llm: {
     model: "gpt-4o-mini",
-    temperature: 0.7,
+    temperature: 0,
     maxIterations: 15,
   },
   terminal: {

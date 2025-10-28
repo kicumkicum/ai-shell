@@ -1,9 +1,15 @@
 import dotenv from "dotenv";
 import OpenAI from "openai";
 import readline from "readline";
+import { fileURLToPath } from 'url';
+import path from 'path';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+dotenv.config({ path: path.join(__dirname, '.env.local') });
 // Загружаем переменные окружения из .env.local
-dotenv.config({ path: '.env.local' });
+// dotenv.config({ path: '.env.local' });
 
 // Модули
 import { initLogger, log, LOG_FILE } from "./src/logger.js";

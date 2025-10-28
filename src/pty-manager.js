@@ -32,7 +32,7 @@ export class PTYManager {
       
       log(`PTY DATA (captureMode=${this.captureMode}, hasHandler=${!!this.activeCaptureHandler})`, {
         length: data.length,
-        preview: data.substring(0, 100) + (data.length > 100 ? "..." : "")
+        fullData: data  // Логируем полный вывод
       });
       
       // Если в режиме захвата и есть активный обработчик - вызываем его
@@ -101,7 +101,8 @@ export class PTYManager {
           hasError,
           exitCode,
           executionTime,
-          outputLength: output.length
+          outputLength: output.length,
+          fullOutput: output  // Логируем полный output
         });
         
         resolve({ 
@@ -124,7 +125,7 @@ export class PTYManager {
         log(`DATA CHUNK #${dataChunks.length}`, { 
           chunkLength: data.length,
           totalLength: output.length,
-          chunk: data.substring(0, 100) + (data.length > 100 ? "..." : "")
+          fullChunk: data  // Логируем полный chunk
         });
         
         // Проверяем, получили ли маркер завершения с exit code
