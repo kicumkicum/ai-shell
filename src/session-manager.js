@@ -1,5 +1,6 @@
 import { OutputBuffer } from "./output-buffer.js";
 import { log } from "./logger.js";
+import { ANSICleaner } from "./utils/ansi-cleaner.js";
 import os from "os";
 
 /**
@@ -81,114 +82,157 @@ export class SessionManager {
    * Парсит приглашение терминала для определения хоста и директории
    */
   updateFromTerminalOutput(output) {
-    const session = this.activeSession;
-    
     log('UPDATE FROM TERMINAL OUTPUT - INPUT', {
       outputLength: output.length,
-      fullOutput: output  // Полный входной вывод
+      fullOutput: output
     });
     
-    // Очищаем ANSI escape коды и OSC последовательности
-    let cleanOutput = output.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
-    cleanOutput = cleanOutput.replace(/\x1b\][^\x07]*\x07/g, '');
+    const cleanOutput = ANSICleaner.clean(output);
+    const lastLines = ANSICleaner.getLastLines(cleanOutput, 3);
     
     log('UPDATE FROM TERMINAL OUTPUT - CLEANED', {
       cleanOutputLength: cleanOutput.length,
-      fullCleanOutput: cleanOutput  // Полный очищенный вывод
+      fullCleanOutput: cleanOutput
     });
-    
-    // Берем последние 3 строки для анализа приглашения
-    const lines = cleanOutput.split(/\r?\n/).filter(l => l.trim().length > 0);
-    const lastLines = lines.slice(-3);
     
     // Ищем приглашение в последних строках
     for (const line of lastLines.reverse()) {
-      // Пропускаем строки с AI_SHELL (наше локальное приглашение)
-      if (line.includes('AI_SHELL')) continue;
+      if (this.isLocalPrompt(line)) continue;
       
-      // Паттерн для приглашения: user@host:path$ или user@host:path#
-      const promptMatch = line.match(/([a-zA-Z0-9_\-]+)@([a-zA-Z0-9_\-\.]+):([^\$#]+)[\$#]/);
-      
+      const promptMatch = this.parsePrompt(line);
       if (promptMatch) {
-        const [, user, hostname, path] = promptMatch;
-        
-        log('PROMPT MATCHED', {
-          line: line,
-          user: user,
-          hostname: hostname,
-          path: path
-        });
-        
-        // Определяем локальный hostname
-        const localHostname = os.hostname();
-        const isLocalHost = hostname === localHostname || 
-                           hostname === 'localhost' ||
-                           hostname === process.env.HOSTNAME;
-        
-        // Обновляем директорию
-        if (path.startsWith('~')) {
-          // Заменяем ~ на home директорию
-          this.activeSession.cwd = path.replace('~', process.env.HOME || '/home/' + user);
-        } else {
-          this.activeSession.cwd = path;
-        }
-        
-        // Определяем тип окружения
-        if (!isLocalHost) {
-          // Проверяем по формату hostname - если это ID контейнера (12 hex символов)
-          const isContainerId = /^[a-f0-9]{12}$/.test(hostname);
-          
-          if (isContainerId || this.activeSession.type === 'docker') {
-            // Docker контейнер
-            if (this.activeSession.type !== 'docker') {
-              this.activeSession.type = 'docker';
-              this.activeSession.metadata = {
-                container: hostname,
-                user: user
-              };
-              log('SESSION TYPE CHANGED TO DOCKER', {
-                container: hostname,
-                user: user
-              });
-            }
-          } else {
-            // SSH сессия
-            if (this.activeSession.type !== 'ssh') {
-              this.activeSession.type = 'ssh';
-              this.activeSession.metadata = {
-                host: hostname,
-                user: user,
-                fullHost: `${user}@${hostname}`
-              };
-              log('SESSION TYPE CHANGED TO SSH', {
-                host: hostname,
-                user: user
-              });
-            }
-          }
-        } else if (this.activeSession.type !== 'host') {
-          // Вернулись на локальный хост
-          this.activeSession = this.hostSession;
-          log('SESSION TYPE CHANGED TO HOST');
-        }
-        
-        log('UPDATE FROM TERMINAL OUTPUT - SUCCESS', {
-          type: this.activeSession.type,
-          metadata: this.activeSession.metadata,
-          cwd: this.activeSession.cwd
-        });
-        
+        const { user, hostname, path } = promptMatch;
+        this.updateSessionFromPrompt(user, hostname, path);
         return true;
       }
     }
     
     // Если не нашли приглашение с user@host, пробуем определить директорию из pwd
-    const pwdMatch = cleanOutput.match(/^(\/[^\r\n]+)$/m);
-    if (pwdMatch) {
-      session.cwd = pwdMatch[1];
-      return true;
+    return this.updateFromPwd(cleanOutput);
+  }
+
+  /**
+   * Проверяет, является ли строка локальным приглашением
+   */
+  isLocalPrompt(line) {
+    return line.includes('AI_SHELL');
+  }
+
+  /**
+   * Парсит приглашение терминала
+   * @returns {Object|null} - {user, hostname, path} или null
+   */
+  parsePrompt(line) {
+    const promptMatch = line.match(/([a-zA-Z0-9_\-]+)@([a-zA-Z0-9_\-\.]+):([^\$#]+)[\$#]/);
+    if (!promptMatch) return null;
+    
+    const [, user, hostname, path] = promptMatch;
+    log('PROMPT MATCHED', { line, user, hostname, path });
+    
+    return { user, hostname, path };
+  }
+
+  /**
+   * Обновляет сессию на основе распарсенного приглашения
+   */
+  updateSessionFromPrompt(user, hostname, path) {
+    const isLocalHost = this.isLocalHostname(hostname);
+    
+    // Обновляем директорию
+    this.activeSession.cwd = this.normalizePath(path, user);
+    
+    // Определяем тип окружения
+    if (!isLocalHost) {
+      this.updateRemoteSession(user, hostname);
+    } else if (this.activeSession.type !== 'host') {
+      this.activeSession = this.hostSession;
+      log('SESSION TYPE CHANGED TO HOST');
     }
     
+    log('UPDATE FROM TERMINAL OUTPUT - SUCCESS', {
+      type: this.activeSession.type,
+      metadata: this.activeSession.metadata,
+      cwd: this.activeSession.cwd
+    });
+  }
+
+  /**
+   * Проверяет, является ли hostname локальным
+   */
+  isLocalHostname(hostname) {
+    const localHostname = os.hostname();
+    return hostname === localHostname || 
+           hostname === 'localhost' ||
+           hostname === process.env.HOSTNAME;
+  }
+
+  /**
+   * Нормализует путь (заменяет ~ на home директорию)
+   */
+  normalizePath(path, user) {
+    if (path.startsWith('~')) {
+      return path.replace('~', process.env.HOME || '/home/' + user);
+    }
+    return path;
+  }
+
+  /**
+   * Обновляет сессию для удаленного хоста (SSH или Docker)
+   */
+  updateRemoteSession(user, hostname) {
+    const isContainerId = /^[a-f0-9]{12}$/.test(hostname);
+    
+    if (isContainerId || this.activeSession.type === 'docker') {
+      this.updateDockerSession(user, hostname);
+    } else {
+      this.updateSSHSession(user, hostname);
+    }
+  }
+
+  /**
+   * Обновляет Docker сессию
+   */
+  updateDockerSession(user, hostname) {
+    if (this.activeSession.type !== 'docker') {
+      this.activeSession.type = 'docker';
+      this.activeSession.metadata = {
+        container: hostname,
+        user: user
+      };
+      log('SESSION TYPE CHANGED TO DOCKER', {
+        container: hostname,
+        user: user
+      });
+    }
+  }
+
+  /**
+   * Обновляет SSH сессию
+   */
+  updateSSHSession(user, hostname) {
+    if (this.activeSession.type !== 'ssh') {
+      this.activeSession.type = 'ssh';
+      this.activeSession.metadata = {
+        host: hostname,
+        user: user,
+        fullHost: `${user}@${hostname}`
+      };
+      log('SESSION TYPE CHANGED TO SSH', {
+        host: hostname,
+        user: user
+      });
+    }
+  }
+
+  /**
+   * Обновляет директорию из вывода pwd
+   */
+  updateFromPwd(cleanOutput) {
+    const pwdMatch = cleanOutput.match(/^(\/[^\r\n]+)$/m);
+    if (pwdMatch) {
+      this.activeSession.cwd = pwdMatch[1];
+      return true;
+    }
     return false;
   }
 }

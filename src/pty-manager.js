@@ -1,5 +1,6 @@
 import pty from "node-pty";
 import { log } from "./logger.js";
+import { ErrorAnalyzer } from "./utils/error-analyzer.js";
 
 /**
  * Управление псевдотерминалом (PTY)
@@ -153,27 +154,7 @@ export class PTYManager {
   }
 
   detectErrors(output, exitCode) {
-    // Проверяем exit code
-    if (exitCode !== 0 && exitCode !== -1) {
-      return true;
-    }
-
-    // Проверяем типичные сообщения об ошибках
-    const errorPatterns = [
-      /error:/i,
-      /failed/i,
-      /cannot/i,
-      /permission denied/i,
-      /no such file or directory/i,
-      /command not found/i,
-      /connection refused/i,
-      /no route to host/i,
-      /timeout/i,
-      /unable to/i,
-      /fatal:/i,
-    ];
-
-    return errorPatterns.some(pattern => pattern.test(output));
+    return ErrorAnalyzer.hasError(output, exitCode);
   }
 
   write(data) {

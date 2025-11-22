@@ -1,5 +1,8 @@
 import path from "path";
 import { log } from "./logger.js";
+import { ANSICleaner } from "./utils/ansi-cleaner.js";
+import { ErrorAnalyzer } from "./utils/error-analyzer.js";
+import { ConnectionHandler } from "./utils/connection-handler.js";
 
 /**
  * Реестр инструментов для LLM (Tool-based approach)
@@ -183,45 +186,7 @@ export class ToolRegistry {
   }
 
   analyzeError(output, exitCode, command) {
-    // SSH ошибки
-    if (output.includes('No route to host')) {
-      return 'SSH: Хост недоступен (No route to host). Проверьте IP-адрес и сетевое подключение.';
-    }
-    if (output.includes('Connection refused')) {
-      return 'SSH: Соединение отклонено. SSH сервер может быть не запущен на целевом хосте.';
-    }
-    if (output.includes('Connection timed out')) {
-      return 'SSH: Превышено время ожидания соединения. Хост может быть недоступен или заблокирован файрволом.';
-    }
-    if (output.includes('Permission denied')) {
-      return 'SSH: Доступ запрещён. Проверьте учётные данные или ключи SSH.';
-    }
-
-    // Файловые ошибки
-    if (output.includes('No such file or directory')) {
-      return 'Файл или директория не найдены.';
-    }
-    if (output.includes('Permission denied') && !command.startsWith('ssh')) {
-      return 'Недостаточно прав для выполнения операции.';
-    }
-
-    // Команды
-    if (output.includes('command not found')) {
-      const cmdName = command.split(/\s+/)[0];
-      return `Команда "${cmdName}" не найдена. Возможно, она не установлена.`;
-    }
-
-    // Docker ошибки
-    if (output.includes('No such container')) {
-      return 'Docker контейнер не найден.';
-    }
-
-    // Общая ошибка с exit code
-    if (exitCode !== 0 && exitCode !== -1) {
-      return `Команда завершилась с кодом ошибки ${exitCode}.`;
-    }
-
-    return 'Произошла ошибка при выполнении команды.';
+    return ErrorAnalyzer.analyze(output, exitCode, command);
   }
 
   async changeDirectory({ path: targetPath }) {
@@ -239,81 +204,13 @@ export class ToolRegistry {
   async connectSSH({ host }) {
     this.ptyManager.write(`# 🔐 Подключение к SSH: ${host}\r`);
     
-    // SSH - это интерактивная команда, нужен специальный подход
-    // Просто отправляем команду и ждем приглашение или ошибку
-    this.ptyManager.term.write(`ssh ${host}\r`);
-    
-    // Ждем появления приглашения или ошибки (до 10 секунд)
-    const maxAttempts = 20; // 20 * 500ms = 10 секунд
-    let attempts = 0;
-    let recentOutput = '';
-    
-    while (attempts < maxAttempts) {
-      await new Promise(resolve => setTimeout(resolve, 500));
-      attempts++;
-      
-      // Получаем последний вывод из буфера
-      const session = this.sessionManager.getActive();
-      recentOutput = session.outputBuffer.getLast(2000);
-      
-      // Очищаем от ANSI для проверки
-      let cleanOutput = recentOutput.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
-      // Удаляем также OSC последовательности (заголовки окон)
-      cleanOutput = cleanOutput.replace(/\x1b\][^\x07]*\x07/g, '');
-      // Удаляем control sequences
-      cleanOutput = cleanOutput.replace(/\x1b[^\x1b]*?[a-zA-Z]/g, '');
-      
-      // Берем только ПОСЛЕДНЮЮ строку для проверки приглашения
-      const lines = cleanOutput.split(/\r?\n/).filter(l => l.trim().length > 0);
-      const lastLine = lines[lines.length - 1] || '';
-      
-      log('SSH CONNECTION CHECK', { 
-        attempt: attempts, 
-        lastLine: lastLine,
-        totalLines: lines.length,
-        fullCleanOutput: cleanOutput,  // Полный очищенный вывод
-        fullRawOutput: recentOutput    // Полный сырой вывод
-      });
-      
-      // Проверяем признаки успешного подключения - приглашение user@host
-      // Ищем ТОЛЬКО в последней строке, исключая локальные приглашения
-      const hasRemotePrompt = /@[\w\-\.]+[:#~]/.test(lastLine) && 
-                              !lastLine.includes('AI_SHELL') &&
-                              !lastLine.includes('akioo@oleg-laptop');
-      
-      // Проверяем ошибки SSH во всем выводе
-      const hasSSHError = /connection refused|no route to host|timeout|permission denied|host key verification failed/i.test(cleanOutput);
-      
-      log('SSH PROMPT CHECK', { 
-        hasRemotePrompt, 
-        hasSSHError
-      });
-      
-      if (hasSSHError) {
-        // SSH ошибка обнаружена
-        const error = this.analyzeError(recentOutput, 255, `ssh ${host}`);
-        this.ptyManager.write(`# ❌ Ошибка подключения: ${error}\r`);
-        
-        return { 
-          success: false, 
-          error,
-          exitCode: 255,
-          output: recentOutput
-        };
-      }
-      
-      if (hasRemotePrompt) {
-        // Успешное подключение обнаружено!
-        // Обновляем контекст на основе приглашения терминала
-        // ВАЖНО: сначала обновляем из вывода, потом при необходимости создаем сессию
-        const updated = this.sessionManager.updateFromTerminalOutput(recentOutput);
-        
-        log('SSH CONTEXT UPDATE', {
-          updated,
-          currentType: this.sessionManager.getActive().type,
-          currentMetadata: this.sessionManager.getActive().metadata
-        });
-        
+    const result = await ConnectionHandler.waitForConnection({
+      ptyManager: this.ptyManager,
+      sessionManager: this.sessionManager,
+      command: `ssh ${host}`,
+      type: 'ssh',
+      target: host,
+      onSuccess: (recentOutput) => {
         // Если автоопределение не сработало, создаём SSH сессию вручную
         if (this.sessionManager.getActive().type === 'host') {
           this.sessionManager.enterSSH(host);
@@ -328,95 +225,35 @@ export class ToolRegistry {
           currentContext: currentContext,
           output: recentOutput
         };
+      },
+      onError: (error, recentOutput) => {
+        this.ptyManager.write(`# ❌ Ошибка подключения: ${error}\r`);
+        return { 
+          success: false, 
+          error,
+          exitCode: 255,
+          output: recentOutput
+        };
       }
+    });
+    
+    if (!result.success) {
+      this.ptyManager.write(`# ⚠️ Подключение к ${host} - статус неизвестен (timeout)\r`);
     }
     
-    // Таймаут - не смогли определить статус
-    this.ptyManager.write(`# ⚠️ Подключение к ${host} - статус неизвестен (timeout)\r`);
-    return { 
-      success: false, 
-      error: 'Не удалось определить статус SSH подключения - превышено время ожидания',
-      exitCode: -1,
-      output: recentOutput
-    };
+    return result;
   }
 
   async enterDocker({ container, shell = "/bin/bash" }) {
     this.ptyManager.write(`# 🐳 Вход в Docker контейнер: ${container}\r`);
     
-    // Docker exec - тоже интерактивная команда
-    this.ptyManager.term.write(`docker exec -it ${container} ${shell}\r`);
-    
-    // Ждем появления приглашения или ошибки (до 10 секунд)
-    const maxAttempts = 20;
-    let attempts = 0;
-    let recentOutput = '';
-    
-    while (attempts < maxAttempts) {
-      await new Promise(resolve => setTimeout(resolve, 500));
-      attempts++;
-      
-      // Получаем последний вывод из буфера
-      const session = this.sessionManager.getActive();
-      recentOutput = session.outputBuffer.getLast(2000);
-      
-      // Очищаем от ANSI для проверки
-      let cleanOutput = recentOutput.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
-      // Удаляем также OSC последовательности (заголовки окон)
-      cleanOutput = cleanOutput.replace(/\x1b\][^\x07]*\x07/g, '');
-      // Удаляем control sequences
-      cleanOutput = cleanOutput.replace(/\x1b[^\x1b]*?[a-zA-Z]/g, '');
-      
-      // Берем только ПОСЛЕДНЮЮ строку для проверки приглашения
-      const lines = cleanOutput.split(/\r?\n/).filter(l => l.trim().length > 0);
-      const lastLine = lines[lines.length - 1] || '';
-      
-      log('DOCKER ENTER CHECK', { 
-        attempt: attempts, 
-        lastLine: lastLine,
-        totalLines: lines.length,
-        fullCleanOutput: cleanOutput,  // Полный очищенный вывод
-        fullRawOutput: recentOutput    // Полный сырой вывод
-      });
-      
-      // Проверяем признаки успешного входа в контейнер
-      // Ищем приглашение с user@host ТОЛЬКО в последней строке
-      const hasContainerPrompt = /@[\w\-]+[:#/]/.test(lastLine) && 
-                                 !lastLine.includes('AI_SHELL') &&
-                                 !lastLine.includes('akioo@oleg-laptop');
-      
-      const hasDockerError = /no such container|cannot connect|error response from daemon/i.test(cleanOutput);
-      
-      log('DOCKER PROMPT CHECK', { 
-        hasContainerPrompt, 
-        hasDockerError
-      });
-      
-      if (hasDockerError) {
-        // Docker ошибка
-        const error = this.analyzeError(recentOutput, 1, `docker exec -it ${container} ${shell}`);
-        this.ptyManager.write(`# ❌ Ошибка входа в контейнер: ${error}\r`);
-        
-        return { 
-          success: false, 
-          error,
-          exitCode: 1,
-          output: recentOutput
-        };
-      }
-      
-      if (hasContainerPrompt) {
-        // Успешный вход
-        // Обновляем контекст на основе приглашения терминала
-        // ВАЖНО: сначала обновляем из вывода, потом при необходимости создаем сессию
-        const updated = this.sessionManager.updateFromTerminalOutput(recentOutput);
-        
-        log('DOCKER CONTEXT UPDATE', {
-          updated,
-          currentType: this.sessionManager.getActive().type,
-          currentMetadata: this.sessionManager.getActive().metadata
-        });
-        
+    const result = await ConnectionHandler.waitForConnection({
+      ptyManager: this.ptyManager,
+      sessionManager: this.sessionManager,
+      command: `docker exec -it ${container} ${shell}`,
+      type: 'docker',
+      target: container,
+      onSuccess: (recentOutput) => {
         // Если автоопределение не сработало, создаём Docker сессию вручную
         if (this.sessionManager.getActive().type !== 'docker') {
           this.sessionManager.enterDocker(container);
@@ -431,17 +268,23 @@ export class ToolRegistry {
           currentContext: currentContext,
           output: recentOutput
         };
+      },
+      onError: (error, recentOutput) => {
+        this.ptyManager.write(`# ❌ Ошибка входа в контейнер: ${error}\r`);
+        return { 
+          success: false, 
+          error,
+          exitCode: 1,
+          output: recentOutput
+        };
       }
+    });
+    
+    if (!result.success) {
+      this.ptyManager.write(`# ⚠️ Вход в контейнер ${container} - статус неизвестен (timeout)\r`);
     }
     
-    // Таймаут
-    this.ptyManager.write(`# ⚠️ Вход в контейнер ${container} - статус неизвестен (timeout)\r`);
-    return { 
-      success: false, 
-      error: 'Не удалось определить статус входа в Docker контейнер - превышено время ожидания',
-      exitCode: -1,
-      output: recentOutput
-    };
+    return result;
   }
 
   async exitSession() {
