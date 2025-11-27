@@ -7,7 +7,8 @@
     "test": "cucumber-js",
     "test:smoke": "cucumber-js --tags @smoke",
     "test:report": "cucumber-js --format html:reports/cucumber-report.html",
-    "test:single": "cucumber-js"
+    "test:single": "cucumber-js",
+    "test:cursor-agent": "node test-cursor-agent.js"
   },
   "keywords": [],
   "author": "",
