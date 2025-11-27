@@ -28,3 +28,6 @@ index.old.js
 tmp/
 temp/
 *.tmp
+
+# AI Agent session data (auto-generated)
+.agent
